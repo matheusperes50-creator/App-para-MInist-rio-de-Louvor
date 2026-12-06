@@ -5,7 +5,7 @@ import {
   Music, Search, Trash2, Library, RefreshCw, Calendar, Plus, X, Edit3, 
   CheckCircle2, Clock, PlayCircle, Play, Youtube, ExternalLink, Sparkles, 
   LayoutGrid, List, ArrowDownAZ, ArrowUpAZ, AlertCircle, FileSpreadsheet, 
-  MessageCircle, Copy, Check, Download 
+  MessageCircle, Copy, Check, Download, Share2 
 } from 'lucide-react';
 import { detectSongKeyAndBpmFromYoutube, extractYoutubeVideoId } from '../services/songDetector';
 
@@ -69,8 +69,9 @@ export const Songs: React.FC<SongsProps> = ({
   const lastDetectedUrlRef = useRef<string>('');
   const debounceTimerRef = useRef<any>(null);
 
-  // States for Report (WhatsApp message & Excel)
+  // States for Report (WhatsApp message & Excel) and individual song link sharing
   const [reportCopyFeedback, setReportCopyFeedback] = useState<boolean>(false);
+  const [sharedSongId, setSharedSongId] = useState<string | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [exportScope, setExportScope] = useState<'all' | 'repertoire' | 'filtered'>('all');
 
@@ -409,6 +410,37 @@ export const Songs: React.FC<SongsProps> = ({
       setShowExportModal(false);
     } catch (err) {
       console.error('Falha ao copiar relatório de músicas:', err);
+    }
+  };
+
+  const handleShareSongLink = async (song: Song) => {
+    const rawLink = song.youtubeUrl?.trim();
+    if (!rawLink) return;
+    const fullLink = /^https?:\/\//i.test(rawLink) ? rawLink : `https://${rawLink}`;
+    const cleanArtist = formatSongArtistForReport(song.artist);
+    const label = cleanArtist ? `${song.title} - ${cleanArtist}` : song.title;
+
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({
+          title: song.title,
+          text: `🎶 ${label}`,
+          url: fullLink
+        });
+        setSharedSongId(song.id);
+        setTimeout(() => setSharedSongId(prev => (prev === song.id ? null : prev)), 2500);
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(fullLink);
+      setSharedSongId(song.id);
+      setTimeout(() => setSharedSongId(prev => (prev === song.id ? null : prev)), 2500);
+    } catch (err) {
+      console.error('Falha ao copiar link da música:', err);
     }
   };
 
@@ -921,15 +953,29 @@ export const Songs: React.FC<SongsProps> = ({
 
                   <div className="flex items-center gap-1">
                     {song.youtubeUrl && (
-                      <a 
-                        href={song.youtubeUrl} 
-                        target="_blank" 
-                        rel="noopener noreferrer"
-                        className="p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-xl transition-all"
-                        title="Ver no YouTube"
-                      >
-                        <Youtube size={18} />
-                      </a>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleShareSongLink(song)}
+                          className={`p-2 rounded-xl transition-all cursor-pointer flex items-center gap-1 ${
+                            sharedSongId === song.id
+                              ? 'bg-emerald-500 text-white'
+                              : 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                          }`}
+                          title="Compartilhar link da música"
+                        >
+                          {sharedSongId === song.id ? <Check size={16} /> : <Share2 size={16} />}
+                        </button>
+                        <a 
+                          href={song.youtubeUrl} 
+                          target="_blank" 
+                          rel="noopener noreferrer"
+                          className="p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-xl transition-all"
+                          title="Ver no YouTube"
+                        >
+                          <Youtube size={18} />
+                        </a>
+                      </>
                     )}
                     {isAdmin && (
                       <div className="flex gap-1">
@@ -1032,14 +1078,30 @@ export const Songs: React.FC<SongsProps> = ({
                   </div>
 
                   {song.youtubeUrl && (
-                    <a 
-                      href={song.youtubeUrl} 
-                      target="_blank" 
-                      rel="noopener noreferrer"
-                      className="w-full py-2.5 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 border border-red-100/80 dark:border-red-900/50 rounded-2xl flex items-center justify-center gap-2 text-[10px] font-black uppercase tracking-widest text-red-600 dark:text-red-400 transition-all shadow-xs"
-                    >
-                      <Youtube size={14} className="text-red-600 dark:text-red-400" /> Assistir Vídeo no YouTube
-                    </a>
+                    <div className="flex items-center gap-2">
+                      <a 
+                        href={song.youtubeUrl} 
+                        target="_blank" 
+                        rel="noopener noreferrer"
+                        className="flex-1 py-2.5 px-3 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 border border-red-100/80 dark:border-red-900/50 rounded-2xl flex items-center justify-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-red-600 dark:text-red-400 transition-all shadow-xs"
+                      >
+                        <Youtube size={14} className="text-red-600 dark:text-red-400 shrink-0" />
+                        <span className="truncate">Assistir Vídeo</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleShareSongLink(song)}
+                        className={`py-2.5 px-3.5 rounded-2xl border flex items-center justify-center gap-1.5 text-[10px] font-black uppercase tracking-widest transition-all shadow-xs shrink-0 cursor-pointer ${
+                          sharedSongId === song.id
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 border-emerald-200/80 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
+                        }`}
+                        title="Compartilhar ou copiar o link desta música"
+                      >
+                        {sharedSongId === song.id ? <Check size={14} /> : <Share2 size={14} />}
+                        <span>{sharedSongId === song.id ? 'Copiado!' : 'Compartilhar'}</span>
+                      </button>
+                    </div>
                   )}
 
                   {isAdmin && (

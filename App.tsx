@@ -26,8 +26,19 @@ import {
   DEFAULT_ANNOUNCEMENTS,
   DEFAULT_ATTENDANCE_EVENTS
 } from './initialData';
+import {
+  CloudPayload,
+  compactPayloadForCloud,
+  expandAttendanceFromCloud,
+  expandMemberFromCloud,
+  expandScheduleFromCloud,
+  expandSongFromCloud
+} from './services/cloudCodec';
+
+export { compactPayloadForCloud };
 
 const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyeUYtQd3mDz6cBQxTrJm_jPcV-_ywtI7yxWOQNdfKKFprEXouHdlbUshccSy2DF34I/exec';
+const DIRTY_SYNC_STORAGE_KEY = 'louvor_dirty_cloud_sync';
 
 // Check if current URL directs straight to attendance
 const checkIsAttendanceDirectLink = () => {
@@ -36,86 +47,6 @@ const checkIsAttendanceDirectLink = () => {
   const viewParam = (urlParams.get('view') || urlParams.get('aba') || urlParams.get('page') || '').toLowerCase();
   const hash = (window.location.hash || '').toLowerCase();
   return viewParam === 'presenca' || viewParam === 'attendance' || hash.includes('presenca') || hash.includes('attendance');
-};
-
-// Compact payload before sending to Google Sheets so it fits well within the 50,000 character limit per cell
-export const compactPayloadForCloud = (payload: {
-  members?: Member[];
-  songs?: Song[];
-  schedules?: Schedule[];
-  events?: ExternalEvent[];
-  styles?: LookStyleType[];
-  notes?: RehearsalNote[];
-  announcements?: string;
-  attendanceEvents?: AttendanceEvent[];
-}) => {
-  // Members: omit heavy base64 images over the wire to keep JSON small
-  const cleanMembers = (payload.members || []).map(m => {
-    const clean: any = {
-      id: m.id,
-      name: m.name,
-      roles: m.roles,
-      isActive: m.isActive
-    };
-    if (m.birthDate) clean.birthDate = m.birthDate;
-    if (m.photoUrl && !m.photoUrl.startsWith('data:image')) {
-      clean.photoUrl = m.photoUrl;
-    }
-    return clean;
-  });
-
-  // Songs: omit defaults/empties
-  const cleanSongs = (payload.songs || []).map(s => {
-    const clean: any = {
-      id: s.id,
-      title: s.title,
-      artist: s.artist,
-      key: s.key || ''
-    };
-    if (s.status && s.status !== SongStatus.READY) clean.status = s.status;
-    if (s.youtubeUrl) clean.youtubeUrl = s.youtubeUrl;
-    if (s.bpm) clean.bpm = s.bpm;
-    if (s.holyricsId) clean.holyricsId = s.holyricsId;
-    return clean;
-  });
-
-  // Schedules: omit redundant fields and false flags
-  const cleanSchedules = (payload.schedules || []).map(s => {
-    const clean: any = {
-      id: s.id,
-      date: s.date,
-      serviceType: s.serviceType || 'Domingo (Noite)',
-      leaderIds: s.leaderIds || [],
-      vocalIds: s.vocalIds || [],
-      songs: (s.songs || []).map(sg => {
-        const item: any = { id: sg.id, key: sg.key || '' };
-        if (sg.confirmed) item.confirmed = true;
-        return item;
-      }),
-      assignments: (s.assignments || []).map(a => {
-        const item: any = { role: a.role, memberId: a.memberId };
-        if (a.confirmed) item.confirmed = true;
-        if (a.present) item.present = true;
-        return item;
-      })
-    };
-    if (s.observations && s.observations.trim()) clean.observations = s.observations.trim();
-    if (s.postSermonSong) clean.postSermonSong = s.postSermonSong;
-    if (s.confirmed) clean.confirmed = true;
-    if (s.attendanceMarked) clean.attendanceMarked = true;
-    return clean;
-  });
-
-  return {
-    members: cleanMembers,
-    songs: cleanSongs,
-    schedules: cleanSchedules,
-    events: payload.events || [],
-    styles: payload.styles || [],
-    notes: payload.notes || [],
-    announcements: payload.announcements ?? '',
-    attendanceEvents: payload.attendanceEvents || []
-  };
 };
 
 // Purge any outdated mock test cache if it contains old dummy names from previous testing
@@ -277,6 +208,7 @@ export const App: React.FC = () => {
   });
 
   // Keep live references to state
+  const userRoleRef = useRef(userRole);
   const membersRef = useRef(members);
   const songsRef = useRef(songs);
   const schedulesRef = useRef(schedules);
@@ -286,6 +218,7 @@ export const App: React.FC = () => {
   const announcementsRef = useRef(announcements);
   const attendanceEventsRef = useRef(attendanceEvents);
 
+  useEffect(() => { userRoleRef.current = userRole; }, [userRole]);
   useEffect(() => { membersRef.current = members; }, [members]);
   useEffect(() => { songsRef.current = songs; }, [songs]);
   useEffect(() => { schedulesRef.current = schedules; }, [schedules]);
@@ -294,6 +227,26 @@ export const App: React.FC = () => {
   useEffect(() => { notesRef.current = notes; }, [notes]);
   useEffect(() => { announcementsRef.current = announcements; }, [announcements]);
   useEffect(() => { attendanceEventsRef.current = attendanceEvents; }, [attendanceEvents]);
+
+  // Persisted dirty flag prevents stale auto-syncs from overwriting unsaved local edits
+  const dirtyCloudSyncRef = useRef<boolean>((() => {
+    try {
+      return localStorage.getItem(DIRTY_SYNC_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })());
+
+  const markCloudDirty = useCallback((dirty: boolean) => {
+    dirtyCloudSyncRef.current = dirty;
+    try {
+      if (dirty) {
+        localStorage.setItem(DIRTY_SYNC_STORAGE_KEY, '1');
+      } else {
+        localStorage.removeItem(DIRTY_SYNC_STORAGE_KEY);
+      }
+    } catch {}
+  }, []);
 
   // Sync state to localStorage immediately whenever state changes
   useEffect(() => {
@@ -313,127 +266,167 @@ export const App: React.FC = () => {
 
   const handleLogout = () => {
     try { localStorage.removeItem('louvor_user_role'); } catch {}
+    userRoleRef.current = 'guest';
     setUserRole('guest');
     setView(checkIsAttendanceDirectLink() ? 'attendance' : 'dashboard');
   };
 
-  // Queue of pending data to be written to Google Sheets
-  const pendingSaveRef = useRef<{
-    members?: Member[];
-    songs?: Song[];
-    schedules?: Schedule[];
-    events?: ExternalEvent[];
-    styles?: LookStyleType[];
-    notes?: RehearsalNote[];
-    announcements?: string;
-    attendanceEvents?: AttendanceEvent[];
-  } | null>(null);
-
+  // Queue of pending data & caller resolvers to be written to Google Sheets
+  const pendingSaveRef = useRef<CloudPayload | null>(null);
+  const pendingResolversRef = useRef<Array<(ok: boolean) => void>>([]);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavingProcessRef = useRef(false);
 
+  // Helper to inspect CORS response body so Apps Script HTML exceptions or JSON errors never appear as success
+  const verifyAppsScriptResponse = async (res: Response): Promise<{ ok: boolean; serverError?: string }> => {
+    if (res.type === 'opaque') {
+      return { ok: true };
+    }
+    if (!res.ok) {
+      return { ok: false, serverError: `HTTP ${res.status}` };
+    }
+    try {
+      const text = (await res.text()).trim();
+      if (!text) return { ok: true };
+      if (/^<!doctype\s+html|^<html/i.test(text)) {
+        return { ok: false, serverError: 'Resposta HTML inesperada da planilha Google' };
+      }
+      if (text.startsWith('{')) {
+        const parsed = JSON.parse(text);
+        if (parsed && (parsed.status === 'error' || parsed.success === false || parsed.error)) {
+          return { ok: false, serverError: String(parsed.error || parsed.message || 'Erro retornado pela planilha') };
+        }
+      }
+      return { ok: true };
+    } catch {
+      // If text reading/parsing itself throws unexpectedly, allow HTTP ok status
+      return { ok: true };
+    }
+  };
+
   // Serialized, atomic cloud save engine - ensures only ONE save request in-flight at a time
-  const executeCloudSave = useCallback(async (): Promise<boolean> => {
-    if (isSavingProcessRef.current) return true;
+  const executeCloudSave = useCallback(async (): Promise<void> => {
+    if (isSavingProcessRef.current) return;
     isSavingProcessRef.current = true;
     setIsSyncing(true);
     setSyncStatus('idle');
 
-    let overallSuccess = false;
-
     try {
       while (pendingSaveRef.current) {
-        // Take queued snapshot
         const currentBatch = pendingSaveRef.current;
+        const currentResolvers = pendingResolversRef.current;
         pendingSaveRef.current = null;
+        pendingResolversRef.current = [];
 
-        // Build authoritative complete payload
-        const rawPayload = {
-          members: currentBatch.members ?? membersRef.current ?? [],
-          songs: currentBatch.songs ?? songsRef.current ?? [],
-          schedules: currentBatch.schedules ?? schedulesRef.current ?? [],
-          events: currentBatch.events ?? eventsRef.current ?? [],
-          styles: currentBatch.styles ?? stylesRef.current ?? [],
-          notes: currentBatch.notes ?? notesRef.current ?? [],
-          announcements: currentBatch.announcements ?? announcementsRef.current ?? '',
-          attendanceEvents: currentBatch.attendanceEvents ?? attendanceEventsRef.current ?? []
-        };
-
-        // Compact payload so it safely fits within the Google Sheets 50,000 char per cell limit
-        const compactPayload = compactPayloadForCloud(rawPayload);
-        const bodyStr = JSON.stringify(compactPayload);
-        let saveSuccess = false;
-        let lastErr: any = null;
-
-        // Attempt 1: Standard POST with Content-Type text/plain (CORS safelisted)
+        let batchSuccess = false;
         try {
-          const res = await fetch(SCRIPT_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: bodyStr
-          });
-          if (res.ok || res.status === 200 || res.type === 'opaque') {
-            saveSuccess = true;
-          }
-        } catch (corsErr) {
-          lastErr = corsErr;
-          console.warn('Tentativa padrão de envio falhou, tentando fallback:', corsErr);
-        }
+          const rawPayload: CloudPayload = {
+            members: currentBatch.members ?? membersRef.current ?? [],
+            songs: currentBatch.songs ?? songsRef.current ?? [],
+            schedules: currentBatch.schedules ?? schedulesRef.current ?? [],
+            events: currentBatch.events ?? eventsRef.current ?? [],
+            styles: currentBatch.styles ?? stylesRef.current ?? [],
+            notes: currentBatch.notes ?? notesRef.current ?? [],
+            announcements: currentBatch.announcements ?? announcementsRef.current ?? '',
+            attendanceEvents: currentBatch.attendanceEvents ?? attendanceEventsRef.current ?? []
+          };
 
-        // Attempt 2: Fallback with no-cors if browser blocked redirect
-        if (!saveSuccess) {
+          const compactPayload = compactPayloadForCloud(rawPayload);
+          const bodyStr = JSON.stringify(compactPayload);
+
+          if (bodyStr.length > 49500) {
+            console.warn(`Payload compactado próximo/acima do limite do Google Sheets (${bodyStr.length} caracteres).`);
+          }
+
+          let lastErr: any = null;
+          let serverRejected = false;
+
+          // Attempt 1: Standard POST with Content-Type text/plain (CORS safelisted)
           try {
-            await fetch(SCRIPT_URL, {
+            const res = await fetch(SCRIPT_URL, {
               method: 'POST',
-              mode: 'no-cors',
               headers: { 'Content-Type': 'text/plain;charset=utf-8' },
               body: bodyStr
             });
-            saveSuccess = true;
-          } catch (noCorsErr) {
-            lastErr = noCorsErr;
-            console.error('Tentativa fallback no-cors falhou:', noCorsErr);
+            const check = await verifyAppsScriptResponse(res);
+            if (check.ok) {
+              batchSuccess = true;
+            } else {
+              serverRejected = true;
+              lastErr = new Error(check.serverError || 'Erro ao gravar na planilha Google');
+            }
+          } catch (corsErr) {
+            lastErr = corsErr;
+            console.warn('Tentativa padrão de envio falhou, tentando fallback:', corsErr);
           }
-        }
 
-        if (!saveSuccess) {
-          throw lastErr || new Error('Falha ao comunicar com a planilha Google');
-        }
+          // Attempt 2: Fallback with no-cors ONLY when browser blocked CORS/redirect (never after explicit server rejection)
+          if (!batchSuccess && !serverRejected) {
+            try {
+              await fetch(SCRIPT_URL, {
+                method: 'POST',
+                mode: 'no-cors',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: bodyStr
+              });
+              batchSuccess = true;
+            } catch (noCorsErr) {
+              lastErr = noCorsErr;
+              console.error('Tentativa fallback no-cors falhou:', noCorsErr);
+            }
+          }
 
-        overallSuccess = true;
-        const nowFormatted = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-        setLastSavedTimestamp(nowFormatted);
-        try { localStorage.setItem('louvor_last_saved_time', nowFormatted); } catch {}
-        setSyncStatus('success');
-        setHasFetchedFromCloud(true);
+          if (!batchSuccess) {
+            throw lastErr || new Error('Falha ao comunicar com a planilha Google');
+          }
+
+          const nowFormatted = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          setLastSavedTimestamp(nowFormatted);
+          try { localStorage.setItem('louvor_last_saved_time', nowFormatted); } catch {}
+          setSyncStatus('success');
+          setHasFetchedFromCloud(true);
+
+          if (!pendingSaveRef.current) {
+            markCloudDirty(false);
+          }
+          currentResolvers.forEach(resolve => resolve(true));
+        } catch (batchError) {
+          console.error('Erro ao persistir dados na planilha Google:', batchError);
+          setSyncStatus('error');
+          markCloudDirty(true);
+          currentResolvers.forEach(resolve => resolve(false));
+        }
       }
-      return overallSuccess;
-    } catch (error) {
-      console.error('Erro ao persistir dados na planilha Google:', error);
-      setSyncStatus('error');
-      return false;
     } finally {
       isSavingProcessRef.current = false;
       setIsSyncing(false);
+
+      if (pendingResolversRef.current.length > 0 && !pendingSaveRef.current) {
+        const dangling = pendingResolversRef.current;
+        pendingResolversRef.current = [];
+        dangling.forEach(resolve => resolve(false));
+      }
+
+      if (pendingSaveRef.current) {
+        setTimeout(() => {
+          if (!isSavingProcessRef.current && pendingSaveRef.current) {
+            void executeCloudSave();
+          }
+        }, 0);
+      }
+
       setTimeout(() => {
         setSyncStatus(prev => prev === 'success' ? 'idle' : prev);
       }, 4000);
     }
-  }, []);
+  }, [markCloudDirty]);
 
-  // Public save function: persists immediately locally and enqueues cloud save
-  const saveToCloudNow = useCallback(async (overridePayload?: {
-    members?: Member[];
-    songs?: Song[];
-    schedules?: Schedule[];
-    events?: ExternalEvent[];
-    styles?: LookStyleType[];
-    notes?: RehearsalNote[];
-    announcements?: string;
-    attendanceEvents?: AttendanceEvent[];
-  }): Promise<boolean> => {
-    // Check permission: admins can save everything, members can only save attendance votes
-    const currentRole = userRole;
-    if (currentRole !== 'admin' && !overridePayload?.attendanceEvents) return false;
+  // Public save function: persists immediately locally, coalesces rapid sequential updates, and awaits real cloud result
+  const saveToCloudNow = useCallback((overridePayload?: CloudPayload): Promise<boolean> => {
+    const currentRole = userRoleRef.current;
+    if (currentRole !== 'admin' && !overridePayload?.attendanceEvents) {
+      return Promise.resolve(false);
+    }
 
     // 1. Immediately apply to local state, refs, and localStorage
     if (overridePayload?.members) {
@@ -477,104 +470,107 @@ export const App: React.FC = () => {
       try { localStorage.setItem('louvor_attendance', JSON.stringify(overridePayload.attendanceEvents)); } catch {}
     }
 
-    // 2. Enqueue into pending cloud save
+    // 2. Mark dirty & enqueue into coalesced pending batch
+    markCloudDirty(true);
     pendingSaveRef.current = {
       ...(pendingSaveRef.current || {}),
       ...(overridePayload || {})
     };
 
-    // 3. Trigger cloud execution
-    return await executeCloudSave();
-  }, [userRole, executeCloudSave]);
+    return new Promise<boolean>((resolve) => {
+      pendingResolversRef.current.push(resolve);
 
-  // Dedicated update handlers
-  const handleSetMembers = useCallback((action: React.SetStateAction<Member[]>) => {
-    setMembers(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      membersRef.current = updated;
-      try { localStorage.setItem('louvor_members', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ members: updated });
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
       }
-      return updated;
+
+      // Micro-batch synchronous calls (e.g. setSongs + setSchedules + onSaveToCloud) into one POST
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null;
+        if (!isSavingProcessRef.current) {
+          void executeCloudSave();
+        }
+      }, 25);
     });
-  }, [userRole, saveToCloudNow]);
+  }, [executeCloudSave, markCloudDirty]);
+
+  // Dedicated update handlers (computed via live refs so React state updaters stay pure)
+  const handleSetMembers = useCallback((action: React.SetStateAction<Member[]>) => {
+    const updated = typeof action === 'function' ? action(membersRef.current) : action;
+    membersRef.current = updated;
+    setMembers(updated);
+    try { localStorage.setItem('louvor_members', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ members: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetSongs = useCallback((action: React.SetStateAction<Song[]>) => {
-    setSongs(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      songsRef.current = updated;
-      try { localStorage.setItem('louvor_songs', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ songs: updated });
-      }
-      return updated;
-    });
-  }, [userRole, saveToCloudNow]);
+    const updated = typeof action === 'function' ? action(songsRef.current) : action;
+    songsRef.current = updated;
+    setSongs(updated);
+    try { localStorage.setItem('louvor_songs', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ songs: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetSchedules = useCallback((action: React.SetStateAction<Schedule[]>) => {
-    setSchedules(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      schedulesRef.current = updated;
-      try { localStorage.setItem('louvor_schedules', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ schedules: updated });
-      }
-      return updated;
-    });
-  }, [userRole, saveToCloudNow]);
+    const updated = typeof action === 'function' ? action(schedulesRef.current) : action;
+    schedulesRef.current = updated;
+    setSchedules(updated);
+    try { localStorage.setItem('louvor_schedules', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ schedules: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetEvents = useCallback((action: React.SetStateAction<ExternalEvent[]>) => {
-    setEvents(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      eventsRef.current = updated;
-      try { localStorage.setItem('louvor_events', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ events: updated });
-      }
-      return updated;
-    });
-  }, [userRole, saveToCloudNow]);
+    const updated = typeof action === 'function' ? action(eventsRef.current) : action;
+    eventsRef.current = updated;
+    setEvents(updated);
+    try { localStorage.setItem('louvor_events', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ events: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetStyles = useCallback((action: React.SetStateAction<LookStyleType[]>) => {
-    setStyles(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      stylesRef.current = updated;
-      try { localStorage.setItem('louvor_styles', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ styles: updated });
-      }
-      return updated;
-    });
-  }, [userRole, saveToCloudNow]);
+    const updated = typeof action === 'function' ? action(stylesRef.current) : action;
+    stylesRef.current = updated;
+    setStyles(updated);
+    try { localStorage.setItem('louvor_styles', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ styles: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetNotes = useCallback((action: React.SetStateAction<RehearsalNote[]>) => {
-    setNotes(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      notesRef.current = updated;
-      try { localStorage.setItem('louvor_notes', JSON.stringify(updated)); } catch (e) {}
-      if (userRole === 'admin') {
-        saveToCloudNow({ notes: updated });
-      }
-      return updated;
-    });
-  }, [userRole, saveToCloudNow]);
+    const updated = typeof action === 'function' ? action(notesRef.current) : action;
+    notesRef.current = updated;
+    setNotes(updated);
+    try { localStorage.setItem('louvor_notes', JSON.stringify(updated)); } catch {}
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ notes: updated });
+    }
+  }, [saveToCloudNow]);
 
   const handleSetAttendanceEvents = useCallback((action: React.SetStateAction<AttendanceEvent[]>) => {
-    setAttendanceEvents(prev => {
-      const updated = typeof action === 'function' ? action(prev) : action;
-      attendanceEventsRef.current = updated;
-      try { localStorage.setItem('louvor_attendance', JSON.stringify(updated)); } catch (e) {}
-      saveToCloudNow({ attendanceEvents: updated });
-      return updated;
-    });
+    const updated = typeof action === 'function' ? action(attendanceEventsRef.current) : action;
+    attendanceEventsRef.current = updated;
+    setAttendanceEvents(updated);
+    try { localStorage.setItem('louvor_attendance', JSON.stringify(updated)); } catch {}
+    void saveToCloudNow({ attendanceEvents: updated });
   }, [saveToCloudNow]);
 
   // SYNC FROM SHEETS:
   // Reads authoritative cloud data and updates state and localStorage directly so all devices match.
   const syncFromSheets = useCallback(async (isAuto = false, forceReplace = false) => {
-    // If local changes are actively saving or pending in the queue, do not clobber with older cloud data!
-    if (!forceReplace && (isSavingProcessRef.current || pendingSaveRef.current)) {
+    // Protect local unsaved edits from being overwritten by stale cloud data
+    if (!forceReplace && (isSavingProcessRef.current || pendingSaveRef.current || flushTimerRef.current || dirtyCloudSyncRef.current)) {
+      if (dirtyCloudSyncRef.current && !isSavingProcessRef.current && !pendingSaveRef.current && !flushTimerRef.current && userRoleRef.current === 'admin') {
+        void saveToCloudNow();
+      }
       return;
     }
 
@@ -612,102 +608,51 @@ export const App: React.FC = () => {
         return;
       }
 
+      // Re-check dirty state after async network fetch before applying cloud data
+      if (!forceReplace && (isSavingProcessRef.current || pendingSaveRef.current || flushTimerRef.current || dirtyCloudSyncRef.current)) {
+        return;
+      }
+
       if (data && typeof data === 'object') {
-        // Members: authoritative array from Google Sheets
+        // Members: expand tuple or object format from Google Sheets
         if (Array.isArray(data.members)) {
-          const enrichedMembers = data.members.map((m: any) => {
-            const defaultMatch = DEFAULT_MEMBERS.find(dm => dm.id === m.id);
-            return {
-              ...m,
-              photoUrl: m.photoUrl || defaultMatch?.photoUrl || ''
-            };
-          });
+          const enrichedMembers = data.members.map((m: any) => expandMemberFromCloud(m, DEFAULT_MEMBERS));
           setMembers(enrichedMembers);
           membersRef.current = enrichedMembers;
           try {
             localStorage.setItem('louvor_members', JSON.stringify(enrichedMembers));
-          } catch (e) {}
+          } catch {}
         }
 
-        // Songs: authoritative array from Google Sheets
+        // Songs: expand tuple or object format from Google Sheets
         if (Array.isArray(data.songs)) {
-          const validSongs = data.songs.map((s: any) => ({
-            ...s,
-            status: s.status || SongStatus.READY,
-            key: s.key || '',
-            youtubeUrl: s.youtubeUrl || ''
-          }));
+          const validSongs = data.songs.map((s: any) => expandSongFromCloud(s));
           setSongs(validSongs);
           songsRef.current = validSongs;
           try {
             localStorage.setItem('louvor_songs', JSON.stringify(validSongs));
-          } catch (e) {}
+          } catch {}
         }
 
-        // Schedules: authoritative list from Google Sheets (normalize song IDs if needed)
+        // Schedules: expand tuple or object format from Google Sheets
         if (Array.isArray(data.schedules)) {
-          const normalized = data.schedules.map((sch: any) => {
-            const leaderIds = Array.isArray(sch.leaderIds) 
-              ? sch.leaderIds 
-              : (sch.leaderId ? [sch.leaderId] : []);
-              
-            const vocalIds = Array.isArray(sch.vocalIds) ? sch.vocalIds : [];
-
-            const assignments = (sch.assignments || []).map((a: any) => ({
-              role: a.role || '',
-              memberId: a.memberId || '',
-              confirmed: !!a.confirmed,
-              present: !!a.present
-            }));
-
-            const songs = (sch.songs || []).map((songItem: any) => {
-              if (typeof songItem === 'string') {
-                return { id: songItem, key: '', confirmed: true };
-              }
-              return {
-                id: songItem?.id || '',
-                key: songItem?.key || '',
-                confirmed: songItem?.confirmed ?? false
-              };
-            });
-
-            const membersList = Array.isArray(sch.members) && sch.members.length > 0
-              ? sch.members
-              : Array.from(new Set([
-                  ...leaderIds,
-                  ...vocalIds,
-                  ...assignments.map((a: any) => a.memberId).filter(Boolean)
-                ]));
-
-            return {
-              ...sch,
-              serviceType: sch.serviceType || 'Domingo (Noite)',
-              leaderIds,
-              vocalIds,
-              assignments,
-              songs,
-              members: membersList,
-              confirmed: !!sch.confirmed,
-              attendanceMarked: !!sch.attendanceMarked,
-              observations: sch.observations || ''
-            };
-          });
-
+          const normalized = data.schedules.map((sch: any) => expandScheduleFromCloud(sch));
           setSchedules(normalized);
           schedulesRef.current = normalized;
           try {
             localStorage.setItem('louvor_schedules', JSON.stringify(normalized));
-          } catch (e) {}
+          } catch {}
         }
 
-        // Attendance: authoritative attendance events from Google Sheets
+        // Attendance: expand tuple or object format from Google Sheets
         const cloudAttendance = Array.isArray(data.attendanceEvents) ? data.attendanceEvents : (Array.isArray(data.attendance) ? data.attendance : null);
         if (Array.isArray(cloudAttendance)) {
-          setAttendanceEvents(cloudAttendance);
-          attendanceEventsRef.current = cloudAttendance;
+          const normalizedAttendance = cloudAttendance.map((ae: any) => expandAttendanceFromCloud(ae));
+          setAttendanceEvents(normalizedAttendance);
+          attendanceEventsRef.current = normalizedAttendance;
           try {
-            localStorage.setItem('louvor_attendance', JSON.stringify(cloudAttendance));
-          } catch (e) {}
+            localStorage.setItem('louvor_attendance', JSON.stringify(normalizedAttendance));
+          } catch {}
         }
 
         // Events: authoritative array from Google Sheets
@@ -716,7 +661,7 @@ export const App: React.FC = () => {
           eventsRef.current = data.events;
           try {
             localStorage.setItem('louvor_events', JSON.stringify(data.events));
-          } catch (e) {}
+          } catch {}
         }
 
         // Notes: authoritative array from Google Sheets
@@ -725,7 +670,7 @@ export const App: React.FC = () => {
           notesRef.current = data.notes;
           try {
             localStorage.setItem('louvor_notes', JSON.stringify(data.notes));
-          } catch (e) {}
+          } catch {}
         }
 
         // Styles: authoritative array from Google Sheets
@@ -734,7 +679,7 @@ export const App: React.FC = () => {
           stylesRef.current = data.styles;
           try {
             localStorage.setItem('louvor_styles', JSON.stringify(data.styles));
-          } catch (e) {}
+          } catch {}
         }
 
         // Announcements: authoritative announcements string from Google Sheets
@@ -743,9 +688,12 @@ export const App: React.FC = () => {
           announcementsRef.current = data.announcements;
           try {
             localStorage.setItem('louvor_announcements', data.announcements);
-          } catch (e) {}
+          } catch {}
         }
 
+        if (forceReplace) {
+          markCloudDirty(false);
+        }
         setHasFetchedFromCloud(true);
         if (!isAuto) setSyncStatus('success');
       }
@@ -757,7 +705,7 @@ export const App: React.FC = () => {
       setInitialLoading(false);
       if (!isAuto) setTimeout(() => setSyncStatus('idle'), 3000);
     }
-  }, []);
+  }, [markCloudDirty, saveToCloudNow]);
 
   // Full manual sync
   const handleManualSync = useCallback(async () => {
@@ -771,6 +719,7 @@ export const App: React.FC = () => {
 
   // Login handler that sets role, stores selected member and immediately triggers a cloud sync to load fresh data
   const handleLogin = useCallback((role: UserRoleType, selectedMember?: Member) => {
+    userRoleRef.current = role;
     setUserRole(role);
     if (role !== 'admin' && (view === 'reports' || view === 'members' || view === 'auto-schedules')) {
       setView('dashboard');
@@ -806,10 +755,10 @@ export const App: React.FC = () => {
     try {
       localStorage.setItem('louvor_announcements', val);
     } catch (e) {}
-    if (userRole === 'admin') {
-      saveToCloudNow({ announcements: val });
+    if (userRoleRef.current === 'admin') {
+      void saveToCloudNow({ announcements: val });
     }
-  }, [userRole, saveToCloudNow]);
+  }, [saveToCloudNow]);
 
   // Export full JSON backup
   const handleExportBackup = () => {
@@ -821,6 +770,7 @@ export const App: React.FC = () => {
       styles,
       notes,
       announcements,
+      attendanceEvents,
       exportedAt: new Date().toISOString()
     };
     const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
@@ -844,16 +794,41 @@ export const App: React.FC = () => {
       try {
         const parsed = JSON.parse(event.target?.result as string);
         if (parsed && typeof parsed === 'object') {
-          if (Array.isArray(parsed.members)) setMembers(parsed.members);
-          if (Array.isArray(parsed.songs)) setSongs(parsed.songs);
-          if (Array.isArray(parsed.schedules)) setSchedules(parsed.schedules);
-          if (Array.isArray(parsed.events)) setEvents(parsed.events);
-          if (Array.isArray(parsed.styles)) setStyles(parsed.styles);
-          if (Array.isArray(parsed.notes)) setNotes(parsed.notes);
-          if (typeof parsed.announcements === 'string') setAnnouncements(parsed.announcements);
+          if (Array.isArray(parsed.members)) {
+            membersRef.current = parsed.members;
+            setMembers(parsed.members);
+          }
+          if (Array.isArray(parsed.songs)) {
+            songsRef.current = parsed.songs;
+            setSongs(parsed.songs);
+          }
+          if (Array.isArray(parsed.schedules)) {
+            schedulesRef.current = parsed.schedules;
+            setSchedules(parsed.schedules);
+          }
+          if (Array.isArray(parsed.events)) {
+            eventsRef.current = parsed.events;
+            setEvents(parsed.events);
+          }
+          if (Array.isArray(parsed.styles)) {
+            stylesRef.current = parsed.styles;
+            setStyles(parsed.styles);
+          }
+          if (Array.isArray(parsed.notes)) {
+            notesRef.current = parsed.notes;
+            setNotes(parsed.notes);
+          }
+          if (typeof parsed.announcements === 'string') {
+            announcementsRef.current = parsed.announcements;
+            setAnnouncements(parsed.announcements);
+          }
+          if (Array.isArray(parsed.attendanceEvents)) {
+            attendanceEventsRef.current = parsed.attendanceEvents;
+            setAttendanceEvents(parsed.attendanceEvents);
+          }
 
           setRestoreFeedback('Backup importado com sucesso! Sincronizando com a nuvem...');
-          if (userRole === 'admin') {
+          if (userRoleRef.current === 'admin') {
             await saveToCloudNow(parsed);
           }
           setTimeout(() => {
@@ -869,6 +844,15 @@ export const App: React.FC = () => {
 
   // Reset all to default official PIBJE ministry data
   const handleResetToDefaultMinistryData = async () => {
+    membersRef.current = DEFAULT_MEMBERS;
+    songsRef.current = DEFAULT_SONGS;
+    schedulesRef.current = DEFAULT_SCHEDULES;
+    eventsRef.current = DEFAULT_EVENTS;
+    stylesRef.current = DEFAULT_STYLES;
+    notesRef.current = DEFAULT_NOTES;
+    announcementsRef.current = DEFAULT_ANNOUNCEMENTS;
+    attendanceEventsRef.current = DEFAULT_ATTENDANCE_EVENTS;
+
     setMembers(DEFAULT_MEMBERS);
     setSongs(DEFAULT_SONGS);
     setSchedules(DEFAULT_SCHEDULES);
@@ -890,7 +874,7 @@ export const App: React.FC = () => {
     } catch (e) {}
 
     setRestoreFeedback('Dados oficiais do Ministério PIBJE restaurados com sucesso! Sincronizando com a nuvem...');
-    if (userRole === 'admin') {
+    if (userRoleRef.current === 'admin') {
       await saveToCloudNow({
         members: DEFAULT_MEMBERS,
         songs: DEFAULT_SONGS,
@@ -898,7 +882,8 @@ export const App: React.FC = () => {
         events: DEFAULT_EVENTS,
         styles: DEFAULT_STYLES,
         notes: DEFAULT_NOTES,
-        announcements: DEFAULT_ANNOUNCEMENTS
+        announcements: DEFAULT_ANNOUNCEMENTS,
+        attendanceEvents: DEFAULT_ATTENDANCE_EVENTS
       });
     }
     setTimeout(() => {

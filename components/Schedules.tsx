@@ -90,7 +90,7 @@ export const Schedules: React.FC<SchedulesProps> = ({
   const [exportMonth, setExportMonth] = useState('');
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
   const suggestionRef = useRef<HTMLDivElement>(null);
 
   const [leaderIds, setLeaderIds] = useState<string[]>([]);
@@ -712,24 +712,37 @@ export const Schedules: React.FC<SchedulesProps> = ({
       console.error('Erro ao salvar no localStorage:', e);
     }
 
+    const savedMonth = date ? date.slice(0, 7) : '';
+    if (savedMonth && selectedMonthFilter !== 'all' && selectedMonthFilter !== savedMonth) {
+      setSelectedMonthFilter(savedMonth);
+    }
+
     if (onSaveToCloud) {
-      setSaveFeedback('Sincronizando com a planilha Google...');
+      setSaveFeedback({ text: 'Sincronizando com a planilha Google...' });
       Promise.resolve(onSaveToCloud({ 
         schedules: updatedList,
         ...(finalSongsList !== songs ? { songs: finalSongsList } : {})
       })).then((res) => {
         if (res !== false) {
-          setSaveFeedback('Escala salva e sincronizada na planilha Google!');
+          setSaveFeedback({ text: 'Escala salva e sincronizada na planilha Google!' });
         } else {
-          setSaveFeedback('Escala salva localmente (sem permissão de admin na nuvem)');
+          setSaveFeedback({
+            text: isAdmin
+              ? 'Escala salva neste aparelho! Não foi possível sincronizar com a planilha agora — o envio será tentado novamente automaticamente.'
+              : 'Escala salva localmente (sem permissão de admin na nuvem)',
+            isError: true
+          });
         }
-        setTimeout(() => setSaveFeedback(null), 4000);
+        setTimeout(() => setSaveFeedback(null), 5000);
       }).catch(() => {
-        setSaveFeedback('Escala salva localmente (falha temporária de rede)');
-        setTimeout(() => setSaveFeedback(null), 4000);
+        setSaveFeedback({
+          text: 'Escala salva localmente (falha temporária de rede)',
+          isError: true
+        });
+        setTimeout(() => setSaveFeedback(null), 5000);
       });
     } else {
-      setSaveFeedback('Escala salva com sucesso!');
+      setSaveFeedback({ text: 'Escala salva com sucesso!' });
       setTimeout(() => setSaveFeedback(null), 3500);
     }
 
@@ -846,9 +859,13 @@ export const Schedules: React.FC<SchedulesProps> = ({
       </header>
 
       {saveFeedback && (
-        <div className="p-4 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-xs font-bold rounded-2xl flex items-center gap-2 shadow-xs animate-in fade-in">
-          <Check size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
-          <span>{saveFeedback}</span>
+        <div className={`p-4 border text-xs font-bold rounded-2xl flex items-center gap-2 shadow-xs animate-in fade-in ${
+          saveFeedback.isError
+            ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+            : 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+        }`}>
+          <Check size={16} className={saveFeedback.isError ? 'text-amber-600 dark:text-amber-400 shrink-0' : 'text-emerald-600 dark:text-emerald-400 shrink-0'} />
+          <span>{saveFeedback.text}</span>
         </div>
       )}
 
