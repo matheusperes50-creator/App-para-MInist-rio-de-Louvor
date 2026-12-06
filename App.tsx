@@ -88,6 +88,7 @@ export const App: React.FC = () => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [hasFetchedFromCloud, setHasFetchedFromCloud] = useState(false);
   const [restoreFeedback, setRestoreFeedback] = useState<string | null>(null);
   const [holyricsPreselectedScheduleId, setHolyricsPreselectedScheduleId] = useState<string | null>(null);
@@ -248,6 +249,25 @@ export const App: React.FC = () => {
     } catch {}
   }, []);
 
+  const cloudCharCount = useMemo(() => {
+    try {
+      return JSON.stringify(
+        compactPayloadForCloud({
+          members,
+          songs,
+          schedules,
+          events,
+          styles,
+          notes,
+          announcements,
+          attendanceEvents
+        })
+      ).length;
+    } catch {
+      return 0;
+    }
+  }, [members, songs, schedules, events, styles, notes, announcements, attendanceEvents]);
+
   // Sync state to localStorage immediately whenever state changes
   useEffect(() => {
     try {
@@ -310,6 +330,7 @@ export const App: React.FC = () => {
     isSavingProcessRef.current = true;
     setIsSyncing(true);
     setSyncStatus('idle');
+    setSyncErrorMessage(null);
 
     try {
       while (pendingSaveRef.current) {
@@ -332,10 +353,17 @@ export const App: React.FC = () => {
           };
 
           const compactPayload = compactPayloadForCloud(rawPayload);
-          const bodyStr = JSON.stringify(compactPayload);
+          const compactJson = JSON.stringify(compactPayload);
 
-          if (bodyStr.length > 49500) {
-            console.warn(`Payload compactado próximo/acima do limite do Google Sheets (${bodyStr.length} caracteres).`);
+          // If compacted payload grows past 45,000 chars, send split 45k chunks for multi-cell Apps Script
+          const CELL_CHUNK_SIZE = 45000;
+          let bodyStr = compactJson;
+          if (compactJson.length > CELL_CHUNK_SIZE) {
+            const chunks: string[] = [];
+            for (let i = 0; i < compactJson.length; i += CELL_CHUNK_SIZE) {
+              chunks.push(compactJson.slice(i, i + CELL_CHUNK_SIZE));
+            }
+            bodyStr = JSON.stringify({ chunks });
           }
 
           let lastErr: any = null;
@@ -384,15 +412,17 @@ export const App: React.FC = () => {
           setLastSavedTimestamp(nowFormatted);
           try { localStorage.setItem('louvor_last_saved_time', nowFormatted); } catch {}
           setSyncStatus('success');
+          setSyncErrorMessage(null);
           setHasFetchedFromCloud(true);
 
           if (!pendingSaveRef.current) {
             markCloudDirty(false);
           }
           currentResolvers.forEach(resolve => resolve(true));
-        } catch (batchError) {
+        } catch (batchError: any) {
           console.error('Erro ao persistir dados na planilha Google:', batchError);
           setSyncStatus('error');
+          setSyncErrorMessage(batchError?.message || 'Erro ao salvar na planilha Google');
           markCloudDirty(true);
           currentResolvers.forEach(resolve => resolve(false));
         }
@@ -593,11 +623,15 @@ export const App: React.FC = () => {
         const trimmed = (text || '').trim();
         if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
           const parsedInitial = JSON.parse(trimmed);
-          // Auto-detect if multi-cell chunks were returned
+          // Auto-detect if multi-cell chunks were returned in any supported cell-splitting format
           if (Array.isArray(parsedInitial) && parsedInitial.length > 0 && typeof parsedInitial[0] === 'string') {
             data = JSON.parse(parsedInitial.join(''));
+          } else if (Array.isArray(parsedInitial) && parsedInitial.length > 0 && Array.isArray(parsedInitial[0])) {
+            data = JSON.parse(parsedInitial.flat().filter(Boolean).join(''));
           } else if (parsedInitial && typeof parsedInitial === 'object' && Array.isArray(parsedInitial.chunks)) {
             data = JSON.parse(parsedInitial.chunks.join(''));
+          } else if (parsedInitial && typeof parsedInitial === 'object' && Array.isArray(parsedInitial.cells)) {
+            data = JSON.parse(parsedInitial.cells.join(''));
           } else {
             data = parsedInitial;
           }
@@ -969,6 +1003,8 @@ export const App: React.FC = () => {
             onSync={handleSettingsSync}
             isSyncing={isSyncing}
             syncStatus={syncStatus}
+            syncErrorMessage={syncErrorMessage}
+            cloudCharCount={cloudCharCount}
             hasFetchedFromCloud={hasFetchedFromCloud}
             members={members}
             songs={songs}

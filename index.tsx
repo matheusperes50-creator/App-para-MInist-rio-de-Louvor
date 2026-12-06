@@ -76,6 +76,12 @@ class RootErrorBoundary extends Component<Props, State> {
   }
 }
 
+if ((import.meta as any).env?.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations()
+    .then((regs) => regs.forEach((reg) => { void reg.unregister(); }))
+    .catch(() => {});
+}
+
 const rootElement = document.getElementById('root');
 if (!rootElement) {
   throw new Error("Could not find root element to mount to");

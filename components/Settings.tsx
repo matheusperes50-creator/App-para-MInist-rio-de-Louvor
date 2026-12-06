@@ -32,6 +32,8 @@ interface SettingsProps {
   onSync: (forceReplace?: boolean) => Promise<void>;
   isSyncing: boolean;
   syncStatus: 'idle' | 'success' | 'error';
+  syncErrorMessage?: string | null;
+  cloudCharCount?: number;
   hasFetchedFromCloud: boolean;
   members: Member[];
   songs: Song[];
@@ -44,10 +46,58 @@ interface SettingsProps {
   restoreFeedback: string | null;
 }
 
+const MULTI_CELL_APPS_SCRIPT = `function doGet(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+  var lastRow = Math.max(sheet.getLastRow(), 1);
+  var values = sheet.getRange(1, 1, lastRow, 1).getValues();
+  var fullText = '';
+  for (var i = 0; i < values.length; i++) {
+    if (values[i][0]) fullText += String(values[i][0]);
+  }
+  if (!fullText) fullText = '{}';
+  return ContentService
+    .createTextOutput(fullText)
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+  var content = (e && e.postData && e.postData.contents) ? String(e.postData.contents) : '';
+  if (!content) {
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', error: 'Payload vazio' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  try {
+    var parsed = JSON.parse(content);
+    if (parsed && Array.isArray(parsed.chunks)) {
+      content = parsed.chunks.join('');
+    }
+  } catch (err) {}
+
+  var CHUNK_SIZE = 45000;
+  var chunks = [];
+  for (var i = 0; i < content.length; i += CHUNK_SIZE) {
+    chunks.push([content.slice(i, i + CHUNK_SIZE)]);
+  }
+  if (chunks.length === 0) chunks.push(['{}']);
+
+  var oldLastRow = sheet.getLastRow();
+  if (oldLastRow > chunks.length) {
+    sheet.getRange(chunks.length + 1, 1, oldLastRow - chunks.length, 1).clearContent();
+  }
+  sheet.getRange(1, 1, chunks.length, 1).setValues(chunks);
+
+  return ContentService.createTextOutput('Sucesso')
+    .setMimeType(ContentService.MimeType.TEXT);
+}`;
+
 export const Settings: React.FC<SettingsProps> = ({
   onSync,
   isSyncing,
   syncStatus,
+  syncErrorMessage,
+  cloudCharCount = 0,
   hasFetchedFromCloud,
   members = [],
   songs = [],
@@ -61,6 +111,7 @@ export const Settings: React.FC<SettingsProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [showMultiCellScript, setShowMultiCellScript] = useState(false);
   
   // Alteração de senha admin
   const [showPassChange, setShowPassChange] = useState(false);
@@ -329,6 +380,68 @@ export const Settings: React.FC<SettingsProps> = ({
             Forçar Restauração da Planilha
           </button>
         </div>
+
+        {syncStatus === 'error' && syncErrorMessage && (
+          <div className="p-4 bg-rose-50 dark:bg-rose-950/40 rounded-2xl border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-300 flex items-start gap-2.5">
+            <AlertCircle size={16} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            <div>
+              <p className="font-bold">Falha ao sincronizar com a planilha</p>
+              <p className="text-[11px] opacity-90 mt-0.5">{syncErrorMessage}</p>
+            </div>
+          </div>
+        )}
+
+        {cloudCharCount > 0 && (
+          <div className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded-2xl border border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Tamanho compactado atual: {cloudCharCount.toLocaleString('pt-BR')} caracteres
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {cloudCharCount <= 45000
+                  ? `Cabe em 1 célula (sobram ${(50000 - cloudCharCount).toLocaleString('pt-BR')} caracteres livres).`
+                  : `Será dividido automaticamente em ${Math.ceil(cloudCharCount / 45000)} células consecutivas (A1..A${Math.ceil(cloudCharCount / 45000)}).`}
+              </p>
+            </div>
+            {isAdmin && (
+              <button
+                onClick={() => setShowMultiCellScript(!showMultiCellScript)}
+                className="px-3.5 py-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] font-bold text-emerald-700 dark:text-emerald-400 cursor-pointer shrink-0 transition-colors"
+              >
+                {showMultiCellScript ? 'Ocultar Script Multi-Célula' : 'Script Multi-Célula (A1, A2, A3...)'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {isAdmin && showMultiCellScript && (
+          <div className="p-4 bg-slate-900 text-slate-100 rounded-2xl border border-slate-700 space-y-3 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <p className="font-bold text-emerald-300">
+                Código Google Apps Script para dividir automaticamente entre células (A1, A2, A3...)
+              </p>
+              <button
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(MULTI_CELL_APPS_SCRIPT);
+                    showToast('Código Apps Script copiado! Cole em Extensões > Apps Script na planilha.');
+                  } catch {
+                    showToast('Selecione e copie o código abaixo manualmente.');
+                  }
+                }}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl flex items-center gap-1.5 text-[11px] cursor-pointer self-start sm:self-auto"
+              >
+                <Copy size={13} /> Copiar Código
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              Na sua planilha do Google, abra <strong>Extensões &gt; Apps Script</strong>, substitua o código por este e clique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar &gt; Nova versão</strong>. Todos os dados antigos e novos continuam unidos e visíveis normalmente no aplicativo.
+            </p>
+            <pre className="bg-slate-950 p-3 rounded-xl border border-slate-800 overflow-x-auto text-[10px] font-mono text-emerald-200 leading-relaxed max-h-56">
+              {MULTI_CELL_APPS_SCRIPT}
+            </pre>
+          </div>
+        )}
 
         <div className="p-4 bg-emerald-50/50 dark:bg-emerald-950/30 rounded-2xl border border-emerald-100 dark:border-emerald-800 text-xs text-slate-600 dark:text-slate-300 leading-relaxed space-y-1">
           <p className="font-bold text-emerald-900 dark:text-emerald-300 flex items-center gap-1.5">
