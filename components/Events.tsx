@@ -10,17 +10,17 @@ import {
   Check, 
   Clock, 
   Info, 
-  Send,
   ExternalLink,
-  ChevronRight,
   AlertCircle,
   CheckCircle2,
-  Circle,
   Music,
   MessageCircle,
-  Copy,
-  Edit
+  Edit,
+  Play,
+  Share2,
+  Youtube
 } from 'lucide-react';
+import { getYoutubeThumbnail } from './Songs';
 
 interface EventsProps {
   events: ExternalEvent[];
@@ -42,8 +42,18 @@ export const Events: React.FC<EventsProps> = ({ events = [], setEvents, members 
   const [selectedSongs, setSelectedSongs] = useState<string[]>([]);
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [editingEventId, setEditingEventId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'upcoming' | 'history'>('upcoming');
+
+  const resolveEventSong = (sId: string) => {
+    const song = songs.find(s => s.id === sId || (s.title && s.title.toLowerCase() === sId?.toLowerCase()));
+    const rawLink = song ? (song.youtubeUrl || (song as any).link || (song as any).url) : '';
+    const trimmedLink = rawLink && typeof rawLink === 'string' ? rawLink.trim() : '';
+    const validLink = trimmedLink ? (/^https?:\/\//i.test(trimmedLink) ? trimmedLink : `https://${trimmedLink}`) : null;
+    const thumbUrl = validLink ? getYoutubeThumbnail(validLink) : null;
+    return { song, validLink, thumbUrl };
+  };
 
   const getEventText = (event: ExternalEvent) => {
     const dateFormatted = new Date(event.date + 'T00:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });
@@ -60,17 +70,15 @@ export const Events: React.FC<EventsProps> = ({ events = [], setEvents, members 
     if (event.repertoire && event.repertoire.length > 0) {
       text += `\n🎶 *REPERTÓRIO:*\n`;
       event.repertoire.forEach((sId, i) => {
-        const song = songs.find(s => s.id === sId || (s.title && s.title.toLowerCase() === sId?.toLowerCase()));
+        const { song, validLink } = resolveEventSong(sId);
         if (song) {
-          const rawLink = song.youtubeUrl || (song as any).link || (song as any).url;
-          const trimmedLink = rawLink && typeof rawLink === 'string' ? rawLink.trim() : '';
-          const validLink = trimmedLink ? (/^https?:\/\//i.test(trimmedLink) ? trimmedLink : `https://${trimmedLink}`) : null;
-
           text += `${i + 1}. ${song.title}${song.key ? ` (${song.key})` : ''}\n`;
           if (validLink) {
             const icon = validLink.includes('youtu') ? '▶️' : '🔗';
             text += `   ${icon} ${validLink}\n`;
           }
+        } else {
+          text += `${i + 1}. ${sId}\n`;
         }
       });
     }
@@ -79,14 +87,54 @@ export const Events: React.FC<EventsProps> = ({ events = [], setEvents, members 
     return text;
   };
 
+  const copyTextWithFallback = async (text: string) => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand('copy');
+    document.body.removeChild(textarea);
+  };
+
   const handleCopyEventText = async (event: ExternalEvent) => {
     const text = getEventText(event);
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextWithFallback(text);
       setCopyFeedback(event.id);
       setTimeout(() => setCopyFeedback(null), 2000);
     } catch (err) {
       console.error('Falha ao copiar:', err);
+    }
+  };
+
+  const handleShareEvent = async (event: ExternalEvent) => {
+    const text = getEventText(event);
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({
+          title: event.title,
+          text
+        });
+        setShareFeedback(event.id);
+        setTimeout(() => setShareFeedback(null), 2000);
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+
+    try {
+      await copyTextWithFallback(text);
+      setShareFeedback(event.id);
+      setTimeout(() => setShareFeedback(null), 2000);
+    } catch (err) {
+      console.error('Falha ao compartilhar:', err);
     }
   };
 
@@ -299,11 +347,18 @@ export const Events: React.FC<EventsProps> = ({ events = [], setEvents, members 
                   {event.status === 'pending' ? <Clock size={12} /> : event.status === 'confirmed' ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
                   {event.status === 'pending' ? 'Aguardando confirmação' : event.status === 'confirmed' ? 'Confirmado' : 'Recusado'}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button 
+                    onClick={() => handleShareEvent(event)}
+                    className={`p-2 rounded-xl transition-all cursor-pointer ${shareFeedback === event.id ? 'bg-emerald-500 text-white' : 'text-slate-300 dark:text-slate-500 hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-slate-800'}`}
+                    title="Compartilhar evento com links das músicas"
+                  >
+                    {shareFeedback === event.id ? <Check size={18} /> : <Share2 size={18} />}
+                  </button>
                   <button 
                     onClick={() => handleCopyEventText(event)}
                     className={`p-2 rounded-xl transition-all cursor-pointer ${copyFeedback === event.id ? 'bg-emerald-500 text-white' : 'text-slate-300 dark:text-slate-500 hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-slate-800'}`}
-                    title="Copiar para WhatsApp"
+                    title="Copiar convite com links para WhatsApp"
                   >
                     {copyFeedback === event.id ? <Check size={18} /> : <MessageCircle size={18} />}
                   </button>
@@ -369,17 +424,86 @@ export const Events: React.FC<EventsProps> = ({ events = [], setEvents, members 
                     <p className="text-[10px] font-black text-slate-400 dark:text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2">
                       <Music size={12} /> Repertório ({(event.repertoire || []).length})
                     </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(event.repertoire || []).map(sId => {
-                        const song = songs.find(s => s.id === sId);
-                        return (
-                          <span key={sId} className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-800 text-[9px] font-black uppercase text-indigo-500 dark:text-indigo-400 rounded-lg">
-                            {song?.title || 'Música'}
-                          </span>
-                        );
-                      })}
-                      {(!event.repertoire || event.repertoire.length === 0) && <span className="text-[10px] text-slate-300 dark:text-slate-600 font-bold italic">Nenhuma música selecionada</span>}
-                    </div>
+                    {event.repertoire && event.repertoire.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {event.repertoire.map(sId => {
+                          const { song, validLink, thumbUrl } = resolveEventSong(sId);
+                          const songTitle = song?.title || sId;
+
+                          if (validLink) {
+                            const isYoutube = validLink.includes('youtu');
+                            return (
+                              <a
+                                key={sId}
+                                href={validLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Assistir "${songTitle}" no YouTube`}
+                                className="group/song flex items-center gap-2.5 p-1.5 pr-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/80 hover:border-red-300 dark:hover:border-red-500/60 hover:bg-red-50/40 dark:hover:bg-red-950/20 transition-all cursor-pointer"
+                              >
+                                <div className="w-10 h-7 rounded-md overflow-hidden relative shrink-0 bg-slate-900 flex items-center justify-center shadow-xs">
+                                  {thumbUrl ? (
+                                    <>
+                                      <img
+                                        src={thumbUrl}
+                                        alt={songTitle}
+                                        className="w-full h-full object-cover group-hover/song:scale-105 transition-transform duration-200"
+                                        loading="lazy"
+                                      />
+                                      <div className="absolute inset-0 bg-black/25 group-hover/song:bg-black/40 flex items-center justify-center transition-colors">
+                                        <Play size={10} className="text-white drop-shadow" fill="white" />
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <div className="w-full h-full bg-indigo-600 flex items-center justify-center">
+                                      <ExternalLink size={12} className="text-white" />
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100 leading-snug group-hover/song:text-red-600 dark:group-hover/song:text-red-400 transition-colors">
+                                      {songTitle}
+                                    </span>
+                                    {song?.key && (
+                                      <span className="text-[9px] font-black text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded shrink-0">
+                                        {song.key}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-red-600 dark:text-red-400 shrink-0 flex items-center gap-1" title={isYoutube ? 'Abrir no YouTube' : 'Abrir link'}>
+                                    {isYoutube ? <Youtube size={15} /> : <ExternalLink size={13} />}
+                                  </span>
+                                </div>
+                              </a>
+                            );
+                          }
+
+                          return (
+                            <div
+                              key={sId}
+                              className="flex items-center gap-2.5 p-1.5 pr-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800"
+                            >
+                              <div className="w-10 h-7 rounded-md bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-800 flex items-center justify-center shrink-0 text-indigo-500 dark:text-indigo-400">
+                                <Music size={12} />
+                              </div>
+                              <div className="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-bold text-slate-700 dark:text-slate-200 leading-snug">
+                                  {songTitle}
+                                </span>
+                                {song?.key && (
+                                  <span className="text-[9px] font-black text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded shrink-0">
+                                    {song.key}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span className="text-[10px] text-slate-300 dark:text-slate-600 font-bold italic">Nenhuma música selecionada</span>
+                    )}
                   </div>
                 </div>
               </div>
