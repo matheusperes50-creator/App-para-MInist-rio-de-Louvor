@@ -31,8 +31,10 @@ import {
   UserCheck,
   ExternalLink,
   GripVertical,
-  MonitorPlay
+  MonitorPlay,
+  ListMusic
 } from 'lucide-react';
+import { PlaylistModal, InitialPlaylistSong } from './PlaylistModal';
 
 interface SchedulesProps {
   schedules: Schedule[];
@@ -91,6 +93,7 @@ export const Schedules: React.FC<SchedulesProps> = ({
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [saveFeedback, setSaveFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [playlistSchedule, setPlaylistSchedule] = useState<Schedule | null>(null);
   const suggestionRef = useRef<HTMLDivElement>(null);
 
   const [leaderIds, setLeaderIds] = useState<string[]>([]);
@@ -1281,6 +1284,16 @@ export const Schedules: React.FC<SchedulesProps> = ({
                 </div>
                 {!isSelectionMode && (
                   <div className="flex gap-1">
+                    {(sch.songs && sch.songs.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); setPlaylistSchedule(sch); }}
+                        className="p-2 rounded-lg bg-red-600/90 hover:bg-red-600 text-white transition-all cursor-pointer"
+                        title="Gerar playlist desta escala no YouTube"
+                      >
+                        <ListMusic size={16} />
+                      </button>
+                    )}
                     {onSendToHolyrics && (
                       <button
                         onClick={(e) => { e.stopPropagation(); onSendToHolyrics(sch.id); }}
@@ -1427,7 +1440,20 @@ export const Schedules: React.FC<SchedulesProps> = ({
               )}
               
               <div className="mt-6 pt-4 border-t border-white/5">
-                <h4 className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.2em] text-emerald-400 mb-3"><Music size={14} /> Músicas do Dia</h4>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h4 className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.2em] text-emerald-400"><Music size={14} /> Músicas do Dia</h4>
+                  {!isSelectionMode && (sch.songs || []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setPlaylistSchedule(sch); }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-600/90 hover:bg-red-600 text-white text-[10px] font-black uppercase tracking-wider transition-all shadow-sm cursor-pointer"
+                      title="Abrir sequência de músicas da escala no YouTube"
+                    >
+                      <ListMusic size={12} />
+                      <span>Playlist</span>
+                    </button>
+                  )}
+                </div>
                 <div className="space-y-1.5">
                   {(sch.songs || []).length > 0 ? (sch.songs || []).map((songData, i) => {
                     const sId = typeof songData === 'string' ? songData : songData.id;
@@ -1535,6 +1561,43 @@ export const Schedules: React.FC<SchedulesProps> = ({
           </div>
         )}
       </div>
+
+      {playlistSchedule && (
+        <PlaylistModal
+          isOpen={Boolean(playlistSchedule)}
+          onClose={() => setPlaylistSchedule(null)}
+          songs={songs}
+          title={`Playlist — ${formatDateSafely(playlistSchedule.date)}`}
+          subtitle={`${getDayOfWeek(playlistSchedule.date)} (${playlistSchedule.serviceType}) • Sequência pronta para abrir no YouTube.`}
+          initialTab="order"
+          defaultFilter="all"
+          shareHeader={`▶️ *Playlist da Escala — ${formatDateSafely(playlistSchedule.date)} (${playlistSchedule.serviceType})*`}
+          initialItems={(playlistSchedule.songs || []).map((songData): InitialPlaylistSong => {
+            const sId = typeof songData === 'string' ? songData : songData.id;
+            const sKey = typeof songData === 'string' ? '' : songData.key;
+            const fallbackTitle = typeof songData === 'object' ? (songData as any).title : songData;
+            return { id: sId, key: sKey || undefined, titleFallback: fallbackTitle };
+          })}
+          postSermonSong={
+            playlistSchedule.postSermonSong
+              ? {
+                  id:
+                    typeof playlistSchedule.postSermonSong === 'string'
+                      ? playlistSchedule.postSermonSong
+                      : playlistSchedule.postSermonSong.id,
+                  key:
+                    typeof playlistSchedule.postSermonSong === 'string'
+                      ? undefined
+                      : playlistSchedule.postSermonSong.key || undefined,
+                  titleFallback:
+                    typeof playlistSchedule.postSermonSong === 'string'
+                      ? playlistSchedule.postSermonSong
+                      : undefined
+                }
+              : null
+          }
+        />
+      )}
     </div>
   );
 };

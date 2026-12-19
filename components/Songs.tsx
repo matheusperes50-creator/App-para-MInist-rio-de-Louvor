@@ -5,9 +5,10 @@ import {
   Music, Search, Trash2, Library, RefreshCw, Calendar, Plus, X, Edit3, 
   CheckCircle2, Clock, PlayCircle, Play, Youtube, ExternalLink, Sparkles, 
   LayoutGrid, List, ArrowDownAZ, ArrowUpAZ, AlertCircle, FileSpreadsheet, 
-  MessageCircle, Copy, Check, Download, Share2 
+  MessageCircle, Copy, Check, Download, Share2, ListMusic 
 } from 'lucide-react';
 import { detectSongKeyAndBpmFromYoutube, extractYoutubeVideoId } from '../services/songDetector';
+import { PlaylistModal } from './PlaylistModal';
 
 interface SongsProps {
   songs: Song[];
@@ -74,6 +75,7 @@ export const Songs: React.FC<SongsProps> = ({
   const [sharedSongId, setSharedSongId] = useState<string | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [exportScope, setExportScope] = useState<'all' | 'repertoire' | 'filtered'>('all');
+  const [showPlaylistModal, setShowPlaylistModal] = useState<boolean>(false);
 
   const resetForm = () => {
     setNewTitle('');
@@ -527,6 +529,16 @@ export const Songs: React.FC<SongsProps> = ({
           </button>
 
           <button 
+            type="button"
+            onClick={() => setShowPlaylistModal(true)}
+            className="p-3 bg-red-600 hover:bg-red-700 text-white rounded-2xl transition-all shadow-md shadow-red-600/20 flex items-center justify-center gap-2 font-black text-[10px] uppercase tracking-widest cursor-pointer"
+            title="Selecionar músicas e criar playlist no YouTube"
+          >
+            <ListMusic size={18} />
+            <span>CRIAR PLAYLIST</span>
+          </button>
+
+          <button 
             onClick={() => { resetForm(); setShowAddModal(true); }}
             className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-6 py-3 bg-emerald-600 text-white font-black rounded-2xl hover:bg-emerald-700 transition-all shadow-lg text-xs uppercase tracking-widest cursor-pointer"
           >
@@ -535,6 +547,17 @@ export const Songs: React.FC<SongsProps> = ({
           </button>
         </div>
       </header>
+
+      <PlaylistModal
+        isOpen={showPlaylistModal}
+        onClose={() => setShowPlaylistModal(false)}
+        songs={songs}
+        title="Criar Playlist no YouTube"
+        subtitle="Selecione as músicas e organize a sequência antes de enviar para o YouTube."
+        initialTab="select"
+        defaultFilter={filterMode === 'new' ? 'new' : 'repertoire'}
+        shareHeader="▶️ *Playlist de Louvor*"
+      />
 
       {/* Modal de Relatório / Exportação */}
       {showExportModal && (
